@@ -1,0 +1,330 @@
+require('dotenv').config();
+const { Telegraf } = require('telegraf');
+const mongoose = require('mongoose');
+const { connectDB } = require('./config/database');
+const { getMainMenu } = require('./keyboards/mainMenu');
+
+// Handlers
+const userHandler = require('./handlers/user');
+const productHandler = require('./handlers/product');
+const orderHandler = require('./handlers/order');
+const adminHandler = require('./handlers/admin');
+
+// Global session storage (oddiy Map)
+global.userStates = new Map();
+
+// Botni ishga tushirish
+const startBot = async () => {
+  console.log('\n🔍 Bot ishga tushirilmoqda...');
+  
+  // MongoDB ulanishini tekshirish
+  console.log('\n📊 MongoDB ulanishini tekshirish...');
+  const dbConnected = await connectDB();
+  
+  if (!dbConnected) {
+    console.error('\n❌ MongoDB ga ulana olmadi. Bot ishga tushmaydi!\n');
+    process.exit(1);
+  }
+  
+  // Bot tokenini tekshirish
+  console.log('\n🤖 Bot tokenini tekshirish...');
+  const bot = new Telegraf(process.env.BOT_TOKEN);
+  
+  try {
+    const botInfo = await bot.telegram.getMe();
+    console.log(`✅ Bot ulandi: @${botInfo.username}`);
+  } catch (err) {
+    console.error('❌ Bot token xato:', err.message);
+    process.exit(1);
+  }
+  
+  console.log(`👑 Admin ID: ${process.env.ADMIN_IDS}`);
+  
+  // ============= BUYRUQLAR =============
+  bot.start(userHandler.start);
+  bot.help(async (ctx) => {
+    const User = require('./models/User');
+    const user = await User.findOne({ userId: ctx.from.id });
+    const lang = user?.language || 'uz';
+    const isAdmin = adminHandler.isAdmin(ctx);
+    
+    const helpText = lang === 'uz' 
+      ? `📖 *Yordam*\n\n/start - Botni boshlash\n/catalog - Mahsulotlar katalogi\n/myorders - Mening buyurtmalarim\n/admin - Admin panel (faqat admin)\n\n❓ Savollar uchun: @hopewood_admin`
+      : `📖 *Помощь*\n\n/start - Запустить бота\n/catalog - Каталог товаров\n/myorders - Мои заказы\n/admin - Панель администратора (только для админа)\n\n❓ Вопросы: @hopewood_admin`;
+    
+    await ctx.replyWithHTML(helpText, getMainMenu(isAdmin, lang));
+  });
+  
+  bot.command('catalog', (ctx) => productHandler.showCatalog(ctx));
+  bot.command('myorders', (ctx) => orderHandler.myOrders(ctx));
+  bot.command('admin', (ctx) => adminHandler.adminPanel(ctx));
+  bot.command('myid', async (ctx) => {
+    await ctx.reply(`
+🆔 *Sizning ID raqamingiz:* \`${ctx.from.id}\`
+
+📝 *Ma'lumotlaringiz:*
+• Ism: ${ctx.from.first_name}
+• Username: @${ctx.from.username || 'yo\'q'}
+
+💡 Bu ID ni .env faylidagi ADMIN_IDS ga qo'shing!
+  `, { parse_mode: 'Markdown' });
+  });
+  
+  // ============= MATNLI XABARLAR =============
+  bot.on('text', async (ctx) => {
+    try {
+      // Buyurtma jarayonida tekshirish
+      const isOrdering = await orderHandler.handleOrderMessage(ctx);
+      if (isOrdering) return;
+      
+      const User = require('./models/User');
+      const user = await User.findOne({ userId: ctx.from.id });
+      const lang = user?.language || 'uz';
+      const isAdmin = adminHandler.isAdmin(ctx);
+      const text = ctx.message.text;
+      
+      const t = {
+        catalog: lang === 'uz' ? '🌿 Katalog' : '🌿 Каталог',
+        categories: lang === 'uz' ? '📂 Kategoriyalar' : '📂 Категории',
+        cart: lang === 'uz' ? '🛍 Savatcha' : '🛍 Корзина',
+        myOrders: lang === 'uz' ? '📦 Buyurtmalarim' : '📦 Мои заказы',
+        about: lang === 'uz' ? 'ℹ️ Biz haqimizda' : 'ℹ️ О нас',
+        contact: lang === 'uz' ? '📞 Aloqa' : '📞 Контакты',
+        language: lang === 'uz' ? '🌐 Til' : '🌐 Язык',
+        admin: lang === 'uz' ? '👑 Admin panel' : '👑 Админ панель'
+      };
+      
+      switch (text) {
+        case t.catalog:
+          await productHandler.showCatalog(ctx);
+          break;
+        case t.categories:
+          await productHandler.showCategories(ctx);
+          break;
+        case t.cart:
+          await orderHandler.showCart(ctx);
+          break;
+        case t.myOrders:
+          await orderHandler.myOrders(ctx);
+          break;
+        case t.about:
+          await userHandler.about(ctx);
+          break;
+        case t.contact:
+          await userHandler.contact(ctx);
+          break;
+        case t.language:
+          await userHandler.changeLanguage(ctx);
+          break;
+        case t.admin:
+          await adminHandler.adminPanel(ctx);
+          break;
+        default:
+          const errorMsg = lang === 'uz' 
+            ? '❓ Iltimos, menyudagi tugmalardan foydalaning'
+            : '❓ Пожалуйста, используйте кнопки меню';
+          await ctx.reply(errorMsg, getMainMenu(isAdmin, lang));
+      }
+    } catch (err) {
+      console.error('Text handler error:', err);
+      await ctx.reply('❌ Xatolik yuz berdi');
+    }
+  });
+  
+  // ============= CALLBACK QUERY HANDLERS =============
+  bot.on('callback_query', async (ctx) => {
+    try {
+      const data = ctx.callbackQuery.data;
+      
+      // Product handlers
+      if (data.startsWith('add_to_cart_')) {
+        const productId = data.replace('add_to_cart_', '');
+        await orderHandler.addToCart(ctx, productId);
+      }
+      else if (data.startsWith('catalog_page_')) {
+        const page = parseInt(data.replace('catalog_page_', ''));
+        await productHandler.showCatalog(ctx, page);
+      }
+      else if (data.startsWith('category_')) {
+        await productHandler.productsByCategory(ctx, data.replace('category_', ''));
+      }
+      // Order handlers
+      else if (data === 'order_checkout') {
+        await orderHandler.startOrder(ctx);
+      }
+      else if (data === 'clear_cart') {
+        await orderHandler.clearCart(ctx);
+      }
+      // Navigation
+      else if (data === 'back_to_catalog') {
+        await productHandler.showCatalog(ctx);
+      }
+      else if (data === 'back_to_categories') {
+        await productHandler.showCategories(ctx);
+      }
+      else if (data === 'back_to_cart') {
+        await orderHandler.showCart(ctx);
+      }
+      else if (data === 'back_to_main') {
+        const User = require('./models/User');
+        const user = await User.findOne({ userId: ctx.from.id });
+        const lang = user?.language || 'uz';
+        const isAdmin = adminHandler.isAdmin(ctx);
+        await ctx.reply('🏠 ' + (lang === 'uz' ? 'Asosiy menyu' : 'Главное меню'), { 
+          parse_mode: 'Markdown', 
+          ...getMainMenu(isAdmin, lang) 
+        });
+      }
+      // Admin panel handlers
+      else if (data === 'admin_stats') {
+        await adminHandler.stats(ctx);
+      }
+      else if (data === 'admin_orders') {
+        await adminHandler.viewOrders(ctx);
+      }
+      else if (data === 'admin_products') {
+        await adminHandler.manageProducts(ctx);
+      }
+      else if (data === 'admin_users') {
+        await adminHandler.usersList(ctx);
+      }
+      else if (data === 'admin_broadcast') {
+        await ctx.reply('📢 Xabar yuborish uchun: /broadcast Xabar matni');
+      }
+      else if (data === 'admin_add_product') {
+        await adminHandler.addProductPrompt(ctx);
+      }
+      else if (data === 'admin_edit_product') {
+        await adminHandler.editProductPrompt(ctx);
+      }
+      else if (data === 'admin_delete_product') {
+        await adminHandler.deleteProductPrompt(ctx);
+      }
+      else if (data.startsWith('admin_edit_product_')) {
+        const productId = data.replace('admin_edit_product_', '');
+        await adminHandler.editProductForm(ctx, productId);
+      }
+      else if (data.startsWith('admin_delete_product_')) {
+        const productId = data.replace('admin_delete_product_', '');
+        await adminHandler.deleteProductConfirm(ctx, productId);
+      }
+      else if (data.startsWith('confirm_delete_')) {
+        const productId = data.replace('confirm_delete_', '');
+        await adminHandler.deleteProduct(ctx, productId);
+      }
+      else if (data.startsWith('admin_product_field_')) {
+        const parts = data.split('_');
+        const productId = parts[3];
+        const field = parts[4];
+        await adminHandler.editProductField(ctx, productId, field);
+      }
+      else if (data.startsWith('status_')) {
+        const parts = data.split('_');
+        await adminHandler.updateStatus(ctx, parts[1], parts[2]);
+      }
+      // Language handlers
+      else if (data === 'lang_uz') {
+        await userHandler.setLanguage(ctx, 'uz');
+      }
+      else if (data === 'lang_ru') {
+        await userHandler.setLanguage(ctx, 'ru');
+      }
+      
+      await ctx.answerCbQuery();
+    } catch (err) {
+      console.error('Callback error:', err);
+      await ctx.answerCbQuery('❌ Xatolik');
+    }
+  });
+  
+  // ============= ADMIN BUYUQLARI =============
+  bot.command('addproduct', async (ctx) => {
+    if (adminHandler.isAdmin(ctx)) {
+      const text = ctx.message.text.replace('/addproduct', '').trim();
+      if (text) {
+        await adminHandler.addProduct(ctx, text);
+      } else {
+        await adminHandler.addProductPrompt(ctx);
+      }
+    } else {
+      await ctx.reply('⛔ Bu buyruq faqat admin uchun!');
+    }
+  });
+  
+  bot.command('editproduct', async (ctx) => {
+    if (adminHandler.isAdmin(ctx)) {
+      const text = ctx.message.text.replace('/editproduct', '').trim();
+      if (text) {
+        const parts = text.split(' ');
+        if (parts.length >= 2) {
+          await adminHandler.editProductField(ctx, parts[0], parts[1], parts.slice(2).join(' '));
+        } else {
+          await adminHandler.editProductPrompt(ctx);
+        }
+      } else {
+        await adminHandler.editProductPrompt(ctx);
+      }
+    } else {
+      await ctx.reply('⛔ Bu buyruq faqat admin uchun!');
+    }
+  });
+  
+  bot.command('deleteproduct', async (ctx) => {
+    if (adminHandler.isAdmin(ctx)) {
+      const productId = ctx.message.text.replace('/deleteproduct', '').trim();
+      if (productId) {
+        await adminHandler.deleteProduct(ctx, productId);
+      } else {
+        await adminHandler.deleteProductPrompt(ctx);
+      }
+    } else {
+      await ctx.reply('⛔ Bu buyruq faqat admin uchun!');
+    }
+  });
+  
+  bot.command('broadcast', async (ctx) => {
+    if (adminHandler.isAdmin(ctx)) {
+      const message = ctx.message.text.replace('/broadcast', '').trim();
+      if (message) {
+        await adminHandler.broadcast(ctx, message);
+      } else {
+        await ctx.reply('❌ Xabar matnini kiriting: /broadcast Xabar matni');
+      }
+    } else {
+      await ctx.reply('⛔ Bu buyruq faqat admin uchun!');
+    }
+  });
+  
+  // ============= BOTNI ISHGA TUSHIRISH =============
+  console.log('\n🚀 Bot ishga tushirilmoqda...\n');
+  
+  bot.launch({
+    dropPendingUpdates: true
+  }).then(() => {
+    console.log('🎉 ========== HopeWood Bot ==========');
+    console.log('✅ Bot muvaffaqiyatli ishga tushdi!');
+    console.log('🤖 Bot ishlayapti...');
+    console.log(`👑 Admin ID: ${process.env.ADMIN_IDS}`);
+    console.log('💾 MongoDB: ✅ Ulangan');
+    console.log('=====================================\n');
+  }).catch(err => {
+    console.error('❌ Bot ishga tushmadi:', err.message);
+    process.exit(1);
+  });
+  
+  // Graceful shutdown
+  process.once('SIGINT', () => {
+    console.log('\n🛑 Bot to\'xtatilmoqda...');
+    bot.stop('SIGINT');
+    mongoose.disconnect();
+    process.exit();
+  });
+  process.once('SIGTERM', () => {
+    console.log('\n🛑 Bot to\'xtatilmoqda...');
+    bot.stop('SIGTERM');
+    mongoose.disconnect();
+    process.exit();
+  });
+};
+
+startBot();
